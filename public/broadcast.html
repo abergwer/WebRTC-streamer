@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Broadcaster</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+      video { width: 100%; background: #000; border-radius: 8px; }
+      #status { margin-top: .5rem; color: #475569; }
+      button { padding: .6rem 1rem; background: #2563eb; color: white;
+               border: none; border-radius: 6px; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <h1>Broadcaster</h1>
+    <p>Plays <code>video.mp4</code> locally and shares it via WebRTC to all connected viewers.</p>
+    <video id="source" src="/video.mp4" controls muted loop playsinline></video>
+    <p>
+      <button id="startBtn">Start broadcasting</button>
+      <span id="status">Idle.</span>
+    </p>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/broadcast.js"></script>
+  </body>
+</html>

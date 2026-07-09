@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>WebRTC MP4 Stream</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+      a.button { display: inline-block; padding: .6rem 1rem; margin-right: .5rem;
+                 background: #2563eb; color: white; border-radius: 6px; text-decoration: none; }
+      code { background: #f1f5f9; padding: .1rem .3rem; border-radius: 4px; }
+    </style>
+  </head>
+  <body>
+    <h1>Stream <code>video.mp4</code> over WebRTC</h1>
+    <p>
+      The Node server is the broadcaster: it decodes <code>video.mp4</code> with
+      a bundled <code>ffmpeg</code> binary and pushes the frames straight into
+      WebRTC tracks. Open the viewer page in any number of tabs / devices to
+      watch.
+    </p>
+    <p>
+      <a class="button" href="/viewer.html">Open viewer</a>
+    </p>
+  </body>
+</html>
