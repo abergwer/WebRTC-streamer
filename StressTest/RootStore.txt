@@ -1,0 +1,64 @@
+import { DroneStore } from './DroneStore';
+import { AirCraftStore } from './AirCraftStore';
+import { MissileStore } from './MissileStore';
+import { PolygonStore } from './PolygonStore';
+import { MapEngineStore } from './MapEngineStore';
+import { DrawingToolStore } from './DrawingToolStore';
+import { EntityService } from './EntityService';
+import { MapStyleStore } from './MapStyleStore';
+import { UIVisibilityStore } from './UIVisibilityStore';
+import { StressTargetStore } from './StressTargetStore';
+
+export class RootStore {
+  droneStore = new DroneStore();
+  airCraftStore = new AirCraftStore();
+  missileStore = new MissileStore();
+  polygonStore = new PolygonStore();
+  mapEngineStore = new MapEngineStore();
+  drawingToolStore = new DrawingToolStore();
+  mapStyleStore = new MapStyleStore();
+  uiVisibilityStore = new UIVisibilityStore();
+
+  // Stress-test swarms. Each is its own `StressTargetStore` instance with
+  // its own targets, timer, and binary buffers — tuning `count` /
+  // `intervalMs` on one doesn't affect the other. Subclassing would break
+  // MobX's `makeAutoObservable` (which forbids superclasses), so per-swarm
+  // defaults are passed as constructor options instead.
+  airCraftStressStore = new StressTargetStore({
+    count: 3500,
+    intervalMs: 200,
+    color: [220, 230, 255],
+    baseSpeedDeg: 0.15,
+    // Aircraft get a shaded ring + fading trail. Missiles stay bare
+    // icons to keep the two swarms visually distinct.
+    withEllipse: true,
+    withTrail: true,
+    // Ids "AC-000001" .. ; realistic civil-aircraft ground-speed range.
+    idPrefix: 'AC',
+    logLabel: 'aircraft',
+    groundspeedRangeKts: [300, 600],
+  });
+  missileStressStore = new StressTargetStore({
+    count: 5000,
+    intervalMs: 250,
+    color: [255, 90, 60],
+    baseSpeedDeg: 0.15,
+    // Ids "MS-000001" .. ; supersonic / hypersonic band.
+    idPrefix: 'MS',
+    logLabel: 'missile',
+    groundspeedRangeKts: [800, 2500],
+  });
+
+  // Single writer for drawn-entity CRUD (create / edit / delete). The UI and
+  // map engines mutate entities only through here; `drawingToolStore` stays
+  // the single source of truth. This is the one seam a future server plugs into.
+  entityService = new EntityService(this.drawingToolStore);
+}
+
+export const rootStore = new RootStore();
+
+if (import.meta.env.DEV) {
+  // Expose for ad-hoc debugging in the browser console, e.g.
+  // __stores.droneStore.upsert({ id: 't1', position: [...], icon: '...' })
+  (window as unknown as { __stores: RootStore }).__stores = rootStore;
+}

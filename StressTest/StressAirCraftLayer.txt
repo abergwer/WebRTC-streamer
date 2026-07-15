@@ -1,0 +1,133 @@
+import type { Layer } from '@deck.gl/core';
+import { IconLayer, PathLayer, SolidPolygonLayer } from '@deck.gl/layers';
+import aircraftIcon from '../../assets/aircraft.png';
+import type { StressTargetStore } from '../../stores/StressTargetStore';
+
+// ============================================================================
+// Batched aircraft stress layer.
+//
+// Renders up to four deck.gl layers off ONE store buffer snapshot, all via
+// the binary `data: { length, startIndices, attributes }` shape so 5k+
+// instances draw with no per-feature accessor callbacks:
+//
+//   1. Trails       — PathLayer of the last N positions per aircraft.
+//   2. Ellipse fill — SolidPolygonLayer, a low-alpha shaded ring per
+//                     aircraft (a "range" indicator).
+//   3. Ellipse edge — PathLayer, the outline of the same ring.
+//   4. Icons        — IconLayer with aircraft.png on top of everything.
+//
+// The ellipse + trail buffers are only present when the store was
+// constructed with `withEllipse: true` / `withTrail: true`. If either is
+// missing, that layer is simply skipped — the aircraft still renders.
+//
+// CRITICAL: IconLayer's binary path REQUIRES `data.attributes.getIcon`
+// (Uint8Array of icon indices) plus INTEGER keys in `iconMapping`.
+// The string-key `getIcon: () => 'marker'` callback path silently
+// no-ops on binary `data` (data[i] is undefined) and nothing renders.
+// ============================================================================
+
+const ICON_SIZE = 24;
+
+/**
+ * Build the aircraft stress-test deck.gl layers from the current buffer
+ * snapshot. Returns `[]` while the sim is stopped or empty, so cost is
+ * zero when the swarm is toggled off.
+ */
+export function createStressAirCraftLayer(store: StressTargetStore): Layer[] {
+  const b = store.buffers;
+  if (!b || b.n === 0) return [];
+
+  const layers: Layer[] = [];
+
+  // Trails first so the ellipse + icon paint on top of them.
+  if (b.trailPositions && b.trailColors && b.trailStartIndices) {
+    layers.push(
+      new PathLayer({
+        id: 'stress-aircraft-trails',
+        data: {
+          length: b.n,
+          startIndices: b.trailStartIndices,
+          attributes: {
+            getPath: { value: b.trailPositions, size: 2 },
+            getColor: { value: b.trailColors, size: 4 },
+          },
+        } as unknown as never[],
+        _pathType: 'open',
+        positionFormat: 'XY',
+        widthUnits: 'pixels',
+        // 2-px minimum so adjacent sub-pixel segments still overlap into
+        // a continuous stroke at low zooms.
+        widthMinPixels: 2,
+        getWidth: 2,
+      }),
+    );
+  }
+
+  if (
+    b.ellipsePositions &&
+    b.ellipseFillColors &&
+    b.ellipseStrokeColors &&
+    b.ellipseStartIndices
+  ) {
+    layers.push(
+      new SolidPolygonLayer({
+        id: 'stress-aircraft-ellipse-fill',
+        data: {
+          length: b.n,
+          startIndices: b.ellipseStartIndices,
+          attributes: {
+            getPolygon: { value: b.ellipsePositions, size: 2 },
+            getFillColor: { value: b.ellipseFillColors, size: 4 },
+          },
+        } as unknown as never[],
+        positionFormat: 'XY',
+      }),
+      new PathLayer({
+        id: 'stress-aircraft-ellipse-stroke',
+        data: {
+          length: b.n,
+          startIndices: b.ellipseStartIndices,
+          attributes: {
+            getPath: { value: b.ellipsePositions, size: 2 },
+            getColor: { value: b.ellipseStrokeColors, size: 4 },
+          },
+        } as unknown as never[],
+        // The ring is closed manually in the packer (last vertex ==
+        // first). Treat as open so deck.gl doesn't re-close it and
+        // draw a stray segment.
+        _pathType: 'open',
+        positionFormat: 'XY',
+        widthUnits: 'pixels',
+        widthMinPixels: 1,
+        getWidth: 1,
+      }),
+    );
+  }
+
+  layers.push(
+    new IconLayer({
+      id: 'stress-aircraft',
+      data: {
+        length: b.n,
+        attributes: {
+          getPosition: { value: b.iconPositions, size: 2 },
+          getAngle: { value: b.iconAngles, size: 1 },
+          getColor: { value: b.iconColors, size: 3 },
+          getIcon: { value: b.iconIds, size: 1 },
+        },
+      } as unknown as never[],
+      // Binary getPosition with size:2 — declare XY so deck.gl doesn't
+      // treat the buffer as XYZ triples.
+      positionFormat: 'XY',
+      iconAtlas: aircraftIcon,
+      // The source PNG is 225x225 — sample the whole image as one icon.
+      // Key `0` (integer) matches the binary `getIcon` values.
+      iconMapping: {
+        0: { x: 0, y: 0, width: 225, height: 225, mask: false },
+      },
+      getSize: ICON_SIZE,
+    }),
+  );
+
+  return layers;
+}

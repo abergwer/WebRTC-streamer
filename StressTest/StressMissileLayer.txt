@@ -1,0 +1,48 @@
+import type { Layer } from '@deck.gl/core';
+import { IconLayer } from '@deck.gl/layers';
+import missileIcon from '../../assets/missile.png';
+import type { StressTargetStore } from '../../stores/StressTargetStore';
+
+// ============================================================================
+// Batched missile stress layer.
+//
+// Same batched pattern as the aircraft layer (see the comment at the top
+// of StressAirCraftLayer.ts) — binary buffers, integer-keyed iconMapping,
+// no per-feature accessor callbacks. A separate factory (rather than a
+// shared one parameterised by icon URL) keeps the layer `id` distinct so
+// deck.gl doesn't reuse GPU state between the two swarms.
+// ============================================================================
+
+const ICON_SIZE = 18;
+
+/**
+ * Build the missile stress-test IconLayer from the current buffer
+ * snapshot. Returns `[]` while the sim is stopped or empty.
+ */
+export function createStressMissileLayer(store: StressTargetStore): Layer[] {
+  const b = store.buffers;
+  if (!b || b.n === 0) return [];
+
+  return [
+    new IconLayer({
+      id: 'stress-missiles',
+      data: {
+        length: b.n,
+        attributes: {
+          getPosition: { value: b.iconPositions, size: 2 },
+          getAngle: { value: b.iconAngles, size: 1 },
+          getColor: { value: b.iconColors, size: 3 },
+          getIcon: { value: b.iconIds, size: 1 },
+        },
+      } as unknown as never[],
+      positionFormat: 'XY',
+      iconAtlas: missileIcon,
+      // missile.png is 225x225; sample the whole image. Integer key `0`
+      // matches the binary `getIcon` values.
+      iconMapping: {
+        0: { x: 0, y: 0, width: 225, height: 225, mask: false },
+      },
+      getSize: ICON_SIZE,
+    }),
+  ];
+}

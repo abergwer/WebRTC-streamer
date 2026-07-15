@@ -1,0 +1,613 @@
+import { makeAutoObservable } from 'mobx';
+
+// ============================================================================
+// Shared stress-test target store
+//
+// Drives a swarm of moving icons rendered by a deck.gl IconLayer via the
+// binary `data: { length, attributes }` shape. Every tick, positions/angles
+// are stepped in place and a fresh `buffers` reference is published so
+// MobX reactions pick up the change and deck.gl re-uploads the vertex data.
+//
+// One class, many instances — RootStore creates one per stress layer
+// (aircraft, missile, ...). Each instance owns its own targets, timer, and
+// buffers, so tuning `count` / `intervalMs` on one doesn't touch the other.
+//
+// Optional per-instance features (opt-in via constructor options):
+//   • `withEllipse`  — pack a closed polygon ring around each target so
+//                      a SolidPolygonLayer + PathLayer can render fill +
+//                      stroke.
+//   • `withTrail`    — keep a rolling window of past positions per target
+//                      so a PathLayer can render a fading trail behind
+//                      each icon.
+// Both features share the same `data.length` / target ordering as the icon
+// buffers, so they can key off the same startIndices array pattern.
+// ============================================================================
+
+/** Rectangle in lng/lat that targets are spawned in and wrap around. */
+export interface StressBBox {
+  west: number;
+  east: number;
+  south: number;
+  north: number;
+}
+
+/** Whole-world default. Latitude capped short of the poles so `1/cos(lat)`
+ *  in the step math stays sane. */
+const WORLD_BBOX: StressBBox = { west: -180, east: 180, south: -70, north: 70 };
+
+/** Ring vertex count. 24 is a good visual/perf tradeoff at world zoom. */
+const RING_STEPS = 24;
+/** Closed ring — first vertex duplicated at the end. */
+const VERTS_PER_RING = RING_STEPS + 1;
+
+/**
+ * Number of past positions kept per target for the trail. A single
+ * position is written per tick, so trail time = TRAIL_LEN × intervalMs
+ * and trail length ≈ TRAIL_LEN × speed. Kept short so aircraft leave a
+ * brief "wake" behind them rather than a long streak across the map.
+ */
+const TRAIL_LEN = 6;
+
+// Pre-compute the unit-circle samples once — the per-target ring is just
+// (cos, sin) * radius + (lng, lat), so packing is a multiply + add per
+// vertex. Sharing these across instances is safe (never mutated).
+const UNIT_COS = new Float32Array(RING_STEPS);
+const UNIT_SIN = new Float32Array(RING_STEPS);
+for (let i = 0; i < RING_STEPS; i++) {
+  const a = (i / RING_STEPS) * Math.PI * 2;
+  UNIT_COS[i] = Math.cos(a);
+  UNIT_SIN[i] = Math.sin(a);
+}
+
+interface Target {
+  /** Stable identifier for this target (e.g. "AC-000001"). Assigned at
+   *  spawn and never mutated. */
+  id: string;
+  lng: number;
+  lat: number;
+  /** Radians, math convention (CCW from east). */
+  heading: number;
+  /** Per-tick heading step in degrees of longitude/latitude. */
+  speedDeg: number;
+  /** Reported ground speed in knots. Not derived from `speedDeg` (which
+   *  is only there to drive on-screen motion) — sampled independently
+   *  at spawn so each target has a distinct, realistic-looking number
+   *  regardless of tick rate. */
+  groundspeedKts: number;
+  /** Ellipse radius around the icon in degrees of latitude. Only used
+   *  when `withEllipse` is on; sampled once at spawn so each target has
+   *  a distinct size. */
+  radiusDeg: number;
+}
+
+/**
+ * Snapshot handed to deck.gl. All typed arrays are consumed via the
+ * binary attribute path — no per-feature callbacks in the layer factory.
+ *
+ * `iconIds`, `ellipseStartIndices`, `trailColors`, and `trailStartIndices`
+ * are constant for the run and reused across ticks; deck.gl compares
+ * references and skips the re-upload on subsequent frames.
+ *
+ * Ellipse / trail fields are `null` when the store was constructed without
+ * `withEllipse` / `withTrail` — layer factories should guard on that.
+ */
+export interface StressTargetBuffers {
+  n: number;
+  /** Per-target stable ids, index i ↔ target i. Same reference every
+   *  tick (allocated once in `start()`) since ids don't change. */
+  ids: string[];
+  /** Per-target ground speed in knots. Same reference every tick. */
+  groundspeedsKts: Float32Array;
+  iconPositions: Float32Array; // [lng, lat] interleaved
+  iconAngles: Float32Array;    // degrees, deck.gl convention
+  iconColors: Uint8Array;      // RGB
+  iconIds: Uint8Array;         // all zeros → iconMapping[0]
+
+  /** Ring vertices, n × VERTS_PER_RING × 2. Populated when withEllipse. */
+  ellipsePositions: Float32Array | null;
+  /** Per-vertex RGBA fill. */
+  ellipseFillColors: Uint8Array | null;
+  /** Per-vertex RGBA stroke. */
+  ellipseStrokeColors: Uint8Array | null;
+  /** Where each target's ring starts (length n + 1). */
+  ellipseStartIndices: Uint32Array | null;
+
+  /** Trail vertices, n × TRAIL_LEN × 2, oldest → newest. */
+  trailPositions: Float32Array | null;
+  /** Per-vertex RGBA, alpha fades tail → head. Constant across ticks. */
+  trailColors: Uint8Array | null;
+  /** Where each target's trail path starts (length n + 1). */
+  trailStartIndices: Uint32Array | null;
+}
+
+/** Tunables per store instance. */
+export interface StressTargetOptions {
+  /** How many moving targets to simulate. */
+  count?: number;
+  /** Tick interval in ms. */
+  intervalMs?: number;
+  /** Sprite tint. */
+  color?: [number, number, number];
+  /** Where targets live; defaults to the whole world. */
+  bbox?: StressBBox;
+  /** Base per-tick speed in degrees; the actual speed is `[base, base*4]`. */
+  baseSpeedDeg?: number;
+  /** Reported ground-speed range in knots. Default `[300, 600]` —
+   *  reasonable for civil aircraft. Set higher (e.g. `[800, 2500]`) for
+   *  the missile swarm. */
+  groundspeedRangeKts?: [number, number];
+  /** Prefix for auto-generated target ids (`"<prefix>-000001"`). */
+  idPrefix?: string;
+  /** Human-readable name used for per-tick console logs
+   *  (e.g. "updated 5000 aircraft"). No log is emitted when omitted. */
+  logLabel?: string;
+  /** Auto-start the ticker in the constructor. Defaults to `true`. */
+  autoStart?: boolean;
+  /**
+   * Emit a closed polygon ring around each target so a SolidPolygonLayer
+   * / PathLayer pair can render a shaded ellipse. Off by default because
+   * missiles / bare icon swarms don't need it.
+   */
+  withEllipse?: boolean;
+  /** Ellipse radius range in degrees. Default `[0.4, 0.9]` — visible at
+   *  world zoom without covering entire continents. */
+  ellipseRadiusRangeDeg?: [number, number];
+  /**
+   * Keep a rolling history of past positions so a PathLayer can render
+   * a fading trail behind each target. Off by default.
+   */
+  withTrail?: boolean;
+}
+
+/**
+ * Generic moving-target store. Instantiate once per stress layer.
+ *
+ * ```ts
+ * const aircraft = new StressTargetStore({
+ *   count: 5000, intervalMs: 200, withEllipse: true, withTrail: true,
+ * });
+ * const missiles = new StressTargetStore({ count: 2000, intervalMs: 100 });
+ * ```
+ */
+export class StressTargetStore {
+  /** Whether the ticker is currently running. */
+  active = false;
+  /** Number of entities to simulate. Changing this restarts the run. */
+  count: number;
+  /** Tick interval in ms. Changing this restarts the ticker. */
+  intervalMs: number;
+  /** Latest buffer snapshot — reassigned per tick to fire reactions. */
+  buffers: StressTargetBuffers | null = null;
+  /** Wall-clock duration of the previous tick (ms). Useful for HUDs. */
+  lastTickMs = 0;
+
+  // Internal state; kept off the MobX proxy (see `false` annotations
+  // below) so mutating individual targets in the hot loop doesn't pay
+  // observability cost.
+  private targets: Target[] = [];
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private lastTickAt = 0;
+  private iconIds: Uint8Array | null = null;
+
+  // Per-target metadata. Assigned once at spawn, never mutated, and the
+  // same references are passed through on every buffer snapshot so any
+  // consumer (deck.gl picking, HUDs, tooltips) can index by target row
+  // without allocation on the hot path.
+  private ids: string[] | null = null;
+  private groundspeedsKts: Float32Array | null = null;
+
+  // Ellipse backing storage. `startIndices` is constant per run
+  // (positions are 0..n*VERTS_PER_RING in fixed strides) → allocated
+  // once and reused.
+  private ellipseStartIndices: Uint32Array | null = null;
+
+  // Trail backing storage. `trailPositions` is replaced per tick (fresh
+  // reference → deck.gl re-uploads); `trailColors` and `trailStartIndices`
+  // never change after first alloc, so they're reused (same ref → deck.gl
+  // skips the upload).
+  private trailPositions: Float32Array | null = null;
+  private trailColors: Uint8Array | null = null;
+  private trailStartIndices: Uint32Array | null = null;
+
+  private readonly color: [number, number, number];
+  private readonly bbox: StressBBox;
+  private readonly baseSpeedDeg: number;
+  private readonly withEllipse: boolean;
+  private readonly ellipseRadiusRangeDeg: [number, number];
+  private readonly withTrail: boolean;
+  private readonly groundspeedRangeKts: [number, number];
+  private readonly idPrefix: string;
+  private readonly logLabel: string | undefined;
+  /** Monotonic counter that seeds each target's numeric id suffix.
+   *  Kept per-instance so restart() gives a fresh id sequence. */
+  private nextIdNum = 0;
+
+  constructor(options: StressTargetOptions = {}) {
+    this.count = options.count ?? 2000;
+    this.intervalMs = options.intervalMs ?? 200;
+    this.color = options.color ?? [255, 80, 80];
+    this.bbox = options.bbox ?? WORLD_BBOX;
+    this.baseSpeedDeg = options.baseSpeedDeg ?? 0.2;
+    this.withEllipse = options.withEllipse ?? false;
+    this.ellipseRadiusRangeDeg = options.ellipseRadiusRangeDeg ?? [0.4, 0.9];
+    this.withTrail = options.withTrail ?? false;
+    this.groundspeedRangeKts = options.groundspeedRangeKts ?? [300, 600];
+    this.idPrefix = options.idPrefix ?? 'T';
+    this.logLabel = options.logLabel;
+
+    makeAutoObservable(
+      this,
+      {
+        targets: false,
+        timer: false,
+        lastTickAt: false,
+        iconIds: false,
+        ids: false,
+        groundspeedsKts: false,
+        ellipseStartIndices: false,
+        trailPositions: false,
+        trailColors: false,
+        trailStartIndices: false,
+        color: false,
+        bbox: false,
+        baseSpeedDeg: false,
+        withEllipse: false,
+        ellipseRadiusRangeDeg: false,
+        withTrail: false,
+        groundspeedRangeKts: false,
+        idPrefix: false,
+        logLabel: false,
+        nextIdNum: false,
+      } as never,
+      { autoBind: true },
+    );
+
+    if (options.autoStart !== false) this.start();
+  }
+
+  start() {
+    if (this.active) return;
+    this.nextIdNum = 0;
+    this.targets = Array.from({ length: this.count }, () => this.spawn());
+    // Zero-filled by default — every instance points at iconMapping[0].
+    // Reused across ticks so deck.gl skips re-uploading it.
+    this.iconIds = new Uint8Array(this.count);
+    // Per-target metadata. Allocated once, filled from `targets`, and
+    // passed by reference on every snapshot — no per-tick allocation.
+    this.ids = new Array<string>(this.count);
+    this.groundspeedsKts = new Float32Array(this.count);
+    for (let i = 0; i < this.count; i++) {
+      const t = this.targets[i];
+      this.ids[i] = t.id;
+      this.groundspeedsKts[i] = t.groundspeedKts;
+    }
+    if (this.withEllipse) this.initEllipseIndices();
+    if (this.withTrail) this.initTrailBuffers();
+    this.buffers = this.packFresh();
+    // Adopt the snapshot's trail buffer as the persistent history so the
+    // next tick can shift it forward.
+    if (this.buffers.trailPositions) {
+      this.trailPositions = this.buffers.trailPositions;
+    }
+    this.active = true;
+    this.lastTickAt = performance.now();
+    this.timer = setInterval(this.tick, this.intervalMs);
+  }
+
+  stop() {
+    if (!this.active) return;
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.active = false;
+    this.targets = [];
+    this.buffers = null;
+    this.iconIds = null;
+    this.ids = null;
+    this.groundspeedsKts = null;
+    this.ellipseStartIndices = null;
+    this.trailPositions = null;
+    this.trailColors = null;
+    this.trailStartIndices = null;
+  }
+
+  toggle() {
+    if (this.active) this.stop();
+    else this.start();
+  }
+
+  /** Change the target count. Restarts the run if currently active. */
+  setCount(count: number) {
+    this.count = Math.max(0, Math.floor(count));
+    if (this.active) {
+      this.stop();
+      this.start();
+    }
+  }
+
+  /** Change the tick interval (ms). Restarts the ticker if active. */
+  setIntervalMs(ms: number) {
+    // 16 ms floor keeps us at ~60 Hz max even if the caller passes 0.
+    this.intervalMs = Math.max(16, Math.floor(ms));
+    if (this.active) {
+      this.stop();
+      this.start();
+    }
+  }
+
+  private spawn(): Target {
+    const { west, east, south, north } = this.bbox;
+    const [rMin, rMax] = this.ellipseRadiusRangeDeg;
+    const [gsMin, gsMax] = this.groundspeedRangeKts;
+    const num = ++this.nextIdNum;
+    return {
+      // 6-digit zero-padded suffix — stable, sortable, cheap to build.
+      id: `${this.idPrefix}-${num.toString().padStart(6, '0')}`,
+      lng: west + Math.random() * (east - west),
+      lat: south + Math.random() * (north - south),
+      heading: Math.random() * Math.PI * 2,
+      // [base, base*4] spread — a fixed speed makes the swarm look
+      // artificially uniform, and a wide spread produces the "some fast,
+      // some slow" look users expect from a stress test.
+      speedDeg: this.baseSpeedDeg + Math.random() * this.baseSpeedDeg * 3,
+      // Ground speed is decoupled from the visual `speedDeg` (which is
+      // tuned for on-screen motion, not physical realism). Sampled from
+      // the configured range so each target gets a distinct number.
+      groundspeedKts: gsMin + Math.random() * (gsMax - gsMin),
+      radiusDeg: rMin + Math.random() * (rMax - rMin),
+    };
+  }
+
+  private stepTarget(t: Target) {
+    // Gentle random-walk on heading produces curved flight paths instead
+    // of straight lines — visually more interesting for a stress demo.
+    t.heading += (Math.random() - 0.5) * 0.2;
+    // 1/cos(lat) keeps east-west travel in metres consistent as latitude
+    // grows, so tracks look straight on the map rather than sagging at
+    // higher latitudes.
+    const xScale = 1 / Math.cos((t.lat * Math.PI) / 180);
+    t.lng += Math.cos(t.heading) * t.speedDeg * xScale;
+    t.lat += Math.sin(t.heading) * t.speedDeg;
+
+    // Wrap around the bbox so the swarm stays in view forever.
+    const { west, east, south, north } = this.bbox;
+    const w = east - west;
+    const h = north - south;
+    if (t.lng < west) t.lng += w;
+    else if (t.lng > east) t.lng -= w;
+    if (t.lat < south) t.lat += h;
+    else if (t.lat > north) t.lat -= h;
+  }
+
+  private tick() {
+    const now = performance.now();
+    this.lastTickMs = now - this.lastTickAt;
+    this.lastTickAt = now;
+    const ts = this.targets;
+    for (let i = 0; i < ts.length; i++) this.stepTarget(ts[i]);
+    // Fresh buffer reference → MobX notifies, deck.gl re-uploads.
+    this.buffers = this.packFresh();
+    // Keep the rolling trail history pointing at the fresh snapshot so
+    // the next shift starts from this frame.
+    if (this.buffers.trailPositions) {
+      this.trailPositions = this.buffers.trailPositions;
+    }
+    // Per-tick heartbeat so devs can eyeball the update cadence. Only
+    // logged when the caller opted in via `logLabel` — raw swarms stay
+    // silent to avoid console spam. Wall-clock ISO timestamp prefix makes
+    // the two swarms easy to correlate in the console.
+    if (this.logLabel) {
+      // eslint-disable-next-line no-console
+      console.log(`[${new Date().toISOString()}] updated ${ts.length} ${this.logLabel}`);
+    }
+  }
+
+  /**
+   * Constant `startIndices` for the ellipse ring layout — every target
+   * has the same VERTS_PER_RING vertices, so this is just a stride.
+   * Allocated once per run; deck.gl skips the re-upload each tick.
+   */
+  private initEllipseIndices() {
+    const n = this.count;
+    const idx = new Uint32Array(n + 1);
+    for (let i = 0; i <= n; i++) idx[i] = i * VERTS_PER_RING;
+    this.ellipseStartIndices = idx;
+  }
+
+  /**
+   * Allocate the per-run trail backing buffers and seed them with the
+   * current target positions (so a fresh start renders a single dot per
+   * target instead of a line through (0,0)).
+   *
+   * `trailColors` and `trailStartIndices` are constant for the run.
+   */
+  private initTrailBuffers() {
+    const n = this.count;
+    const stride = TRAIL_LEN * 2;
+    const positions = new Float32Array(n * stride);
+    const colors = new Uint8Array(n * TRAIL_LEN * 4);
+    const startIndices = new Uint32Array(n + 1);
+    const [r, g, b] = this.color;
+
+    for (let i = 0; i < n; i++) {
+      const t = this.targets[i];
+      const posBase = i * stride;
+      const colBase = i * TRAIL_LEN * 4;
+      for (let j = 0; j < TRAIL_LEN; j++) {
+        positions[posBase + j * 2] = t.lng;
+        positions[posBase + j * 2 + 1] = t.lat;
+        const c = colBase + j * 4;
+        colors[c] = r;
+        colors[c + 1] = g;
+        colors[c + 2] = b;
+        // Linear fade from oldest (tail) to newest (head). A high alpha
+        // floor keeps the whole stroke visible — with no floor the tail
+        // fades into the basemap and looks like a dot near the icon
+        // instead of a connected line.
+        const tt = j / (TRAIL_LEN - 1);
+        colors[c + 3] = Math.round(70 + tt * 170);
+      }
+      startIndices[i] = i * TRAIL_LEN;
+    }
+    startIndices[n] = n * TRAIL_LEN;
+
+    this.trailPositions = positions;
+    this.trailColors = colors;
+    this.trailStartIndices = startIndices;
+  }
+
+  /**
+   * Allocate fresh typed arrays sized for the current target count and
+   * pack them.
+   *
+   * Fresh allocation per tick is intentional: deck.gl detects binary
+   * attribute changes by reference — reusing the same `value` reference
+   * is treated as "no change" and skipped on upload, so an in-place
+   * mutation wouldn't render.
+   *
+   * `iconIds` / `ellipseStartIndices` / `trailColors` / `trailStartIndices`
+   * never change across ticks; the same references pass through so
+   * deck.gl skips those uploads after the first frame.
+   */
+  private packFresh(): StressTargetBuffers {
+    const n = this.targets.length;
+    const iconPositions = new Float32Array(n * 2);
+    const iconAngles = new Float32Array(n);
+    const iconColors = new Uint8Array(n * 3);
+
+    const [r, g, b] = this.color;
+
+    // Ellipse buffers — only allocated when the feature is enabled.
+    const ellipsePositions = this.withEllipse
+      ? new Float32Array(n * VERTS_PER_RING * 2)
+      : null;
+    const ellipseFillColors = this.withEllipse
+      ? new Uint8Array(n * VERTS_PER_RING * 4)
+      : null;
+    const ellipseStrokeColors = this.withEllipse
+      ? new Uint8Array(n * VERTS_PER_RING * 4)
+      : null;
+
+    // Trail buffer — grown from the previous snapshot by shifting each
+    // target's window left and writing the current position at the tail.
+    const trailStride = TRAIL_LEN * 2;
+    let trailPositions: Float32Array | null = null;
+    if (this.withTrail && this.trailPositions) {
+      trailPositions = new Float32Array(n * trailStride);
+      trailPositions.set(this.trailPositions);
+    }
+
+    // Half-bbox thresholds used to detect antimeridian / lat wraps in the
+    // trail below. A single step never covers half the bbox in one tick
+    // (speed is small vs. bbox width), so any bigger jump is a wrap.
+    const bboxHalfW = (this.bbox.east - this.bbox.west) / 2;
+    const bboxHalfH = (this.bbox.north - this.bbox.south) / 2;
+
+    for (let i = 0; i < n; i++) {
+      const t = this.targets[i];
+      iconPositions[i * 2] = t.lng;
+      iconPositions[i * 2 + 1] = t.lat;
+      // Icon sprites point up (north) at angle 0; deck.gl's getAngle is
+      // degrees CCW. `heading` is math-convention radians (CCW from east),
+      // so `angle = heading - 90°`.
+      iconAngles[i] = (t.heading * 180) / Math.PI - 90;
+      iconColors[i * 3] = r;
+      iconColors[i * 3 + 1] = g;
+      iconColors[i * 3 + 2] = b;
+
+      // -- Ellipse ring around the target ---------------------------
+      if (ellipsePositions && ellipseFillColors && ellipseStrokeColors) {
+        // 1/cos(lat) keeps the ring visually circular at higher latitudes
+        // (a degree of lng is shorter than a degree of lat).
+        const xScale = 1 / Math.cos((t.lat * Math.PI) / 180);
+        const ringStart = i * VERTS_PER_RING;
+        const posBase = ringStart * 2;
+        const colBase = ringStart * 4;
+
+        for (let j = 0; j < RING_STEPS; j++) {
+          const dx = UNIT_COS[j] * t.radiusDeg * xScale;
+          const dy = UNIT_SIN[j] * t.radiusDeg;
+          const p = posBase + j * 2;
+          ellipsePositions[p] = t.lng + dx;
+          ellipsePositions[p + 1] = t.lat + dy;
+
+          const c = colBase + j * 4;
+          ellipseFillColors[c] = r;
+          ellipseFillColors[c + 1] = g;
+          ellipseFillColors[c + 2] = b;
+          // Low alpha — 5000 overlapping fills would white out the map
+          // at higher values.
+          ellipseFillColors[c + 3] = 25;
+          ellipseStrokeColors[c] = r;
+          ellipseStrokeColors[c + 1] = g;
+          ellipseStrokeColors[c + 2] = b;
+          ellipseStrokeColors[c + 3] = 200;
+        }
+        // Duplicate first vertex to close the ring.
+        const cp = posBase + RING_STEPS * 2;
+        ellipsePositions[cp] = ellipsePositions[posBase];
+        ellipsePositions[cp + 1] = ellipsePositions[posBase + 1];
+        const cc = colBase + RING_STEPS * 4;
+        ellipseFillColors[cc] = r;
+        ellipseFillColors[cc + 1] = g;
+        ellipseFillColors[cc + 2] = b;
+        ellipseFillColors[cc + 3] = 25;
+        ellipseStrokeColors[cc] = r;
+        ellipseStrokeColors[cc + 1] = g;
+        ellipseStrokeColors[cc + 2] = b;
+        ellipseStrokeColors[cc + 3] = 200;
+      }
+
+      // -- Trail: shift history left, write new position at the tail ---
+      // `copyWithin` does the shift in a single typed-array op per
+      // target. Doing it via a `set(subarray)` would allocate views
+      // unnecessarily.
+      //
+      // Wrap detection: when the target crosses the antimeridian
+      // (lng −180↔180) or the lat edge, the previous newest position is
+      // on the far side of the bbox from the current one. Shifting +
+      // appending would leave that old position in the trail, and
+      // PathLayer would draw a straight line across the whole map
+      // (horizontal for lng wrap, vertical for lat wrap). Detect the
+      // jump and reset the trail so it starts fresh from here.
+      if (trailPositions) {
+        const base = i * trailStride;
+        const prevLng = trailPositions[base + trailStride - 2];
+        const prevLat = trailPositions[base + trailStride - 1];
+        if (
+          Math.abs(t.lng - prevLng) > bboxHalfW ||
+          Math.abs(t.lat - prevLat) > bboxHalfH
+        ) {
+          // Collapse the whole history to the new position — the trail
+          // will grow back naturally over the next TRAIL_LEN ticks.
+          for (let j = 0; j < TRAIL_LEN; j++) {
+            trailPositions[base + j * 2] = t.lng;
+            trailPositions[base + j * 2 + 1] = t.lat;
+          }
+        } else {
+          trailPositions.copyWithin(base, base + 2, base + trailStride);
+          trailPositions[base + trailStride - 2] = t.lng;
+          trailPositions[base + trailStride - 1] = t.lat;
+        }
+      }
+    }
+
+    return {
+      n,
+      ids: this.ids!,
+      groundspeedsKts: this.groundspeedsKts!,
+      iconPositions,
+      iconAngles,
+      iconColors,
+      iconIds: this.iconIds!,
+      ellipsePositions,
+      ellipseFillColors,
+      ellipseStrokeColors,
+      ellipseStartIndices: this.ellipseStartIndices,
+      trailPositions,
+      trailColors: this.trailColors,
+      trailStartIndices: this.trailStartIndices,
+    };
+  }
+}
