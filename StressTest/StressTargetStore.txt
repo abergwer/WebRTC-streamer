@@ -48,6 +48,13 @@ const VERTS_PER_RING = RING_STEPS + 1;
  */
 const TRAIL_LEN = 6;
 
+/**
+ * Knots → degrees of latitude per second.
+ * 1 kt = 1 nautical mile / hour, and 1 nmi = 1/60° of latitude,
+ * so deg/s = kts / 60 / 3600.
+ */
+const KTS_TO_DEG_PER_SEC = 1 / 216000;
+
 // Pre-compute the unit-circle samples once — the per-target ring is just
 // (cos, sin) * radius + (lng, lat), so packing is a multiply + add per
 // vertex. Sharing these across instances is safe (never mutated).
@@ -67,12 +74,13 @@ interface Target {
   lat: number;
   /** Radians, math convention (CCW from east). */
   heading: number;
-  /** Per-tick heading step in degrees of longitude/latitude. */
-  speedDeg: number;
-  /** Reported ground speed in knots. Not derived from `speedDeg` (which
-   *  is only there to drive on-screen motion) — sampled independently
-   *  at spawn so each target has a distinct, realistic-looking number
-   *  regardless of tick rate. */
+  /** On-screen speed in degrees of latitude per (time-scaled) second.
+   *  Derived from `groundspeedKts` at spawn, so a 2500 kt missile
+   *  visibly outruns a 400 kt airliner. */
+  speedDegPerSec: number;
+  /** Reported ground speed in knots. Sampled at spawn from the
+   *  configured range; the single source of truth that both the HUD
+   *  number and the on-screen motion derive from. */
   groundspeedKts: number;
   /** Ellipse radius around the icon in degrees of latitude. Only used
    *  when `withEllipse` is on; sampled once at spawn so each target has
@@ -130,8 +138,12 @@ export interface StressTargetOptions {
   color?: [number, number, number];
   /** Where targets live; defaults to the whole world. */
   bbox?: StressBBox;
-  /** Base per-tick speed in degrees; the actual speed is `[base, base*4]`. */
-  baseSpeedDeg?: number;
+  /** Time compression: how many simulated seconds pass per real second.
+   *  On-screen speed = groundspeedKts × timeScale. At the default `60`
+   *  (1 real second = 1 simulated minute) a 600 kt aircraft moves
+   *  ~0.17°/s — clearly moving at world zoom, while a 2500 kt missile
+   *  is proportionally ~4× faster. `1` = real time. */
+  timeScale?: number;
   /** Reported ground-speed range in knots. Default `[300, 600]` —
    *  reasonable for civil aircraft. Set higher (e.g. `[800, 2500]`) for
    *  the missile swarm. */
@@ -211,7 +223,7 @@ export class StressTargetStore {
 
   private readonly color: [number, number, number];
   private readonly bbox: StressBBox;
-  private readonly baseSpeedDeg: number;
+  private readonly timeScale: number;
   private readonly withEllipse: boolean;
   private readonly ellipseRadiusRangeDeg: [number, number];
   private readonly withTrail: boolean;
@@ -227,7 +239,7 @@ export class StressTargetStore {
     this.intervalMs = options.intervalMs ?? 200;
     this.color = options.color ?? [255, 80, 80];
     this.bbox = options.bbox ?? WORLD_BBOX;
-    this.baseSpeedDeg = options.baseSpeedDeg ?? 0.2;
+    this.timeScale = options.timeScale ?? 60;
     this.withEllipse = options.withEllipse ?? false;
     this.ellipseRadiusRangeDeg = options.ellipseRadiusRangeDeg ?? [0.4, 0.9];
     this.withTrail = options.withTrail ?? false;
@@ -250,7 +262,7 @@ export class StressTargetStore {
         trailStartIndices: false,
         color: false,
         bbox: false,
-        baseSpeedDeg: false,
+        timeScale: false,
         withEllipse: false,
         ellipseRadiusRangeDeg: false,
         withTrail: false,
@@ -341,34 +353,35 @@ export class StressTargetStore {
     const [rMin, rMax] = this.ellipseRadiusRangeDeg;
     const [gsMin, gsMax] = this.groundspeedRangeKts;
     const num = ++this.nextIdNum;
+    // Ground speed is the single source of truth: sampled from the
+    // configured range, then converted to on-screen deg/s through the
+    // shared timeScale — so relative speeds between targets (and between
+    // swarms) are physically proportional.
+    const groundspeedKts = gsMin + Math.random() * (gsMax - gsMin);
     return {
       // 6-digit zero-padded suffix — stable, sortable, cheap to build.
       id: `${this.idPrefix}-${num.toString().padStart(6, '0')}`,
       lng: west + Math.random() * (east - west),
       lat: south + Math.random() * (north - south),
       heading: Math.random() * Math.PI * 2,
-      // [base, base*4] spread — a fixed speed makes the swarm look
-      // artificially uniform, and a wide spread produces the "some fast,
-      // some slow" look users expect from a stress test.
-      speedDeg: this.baseSpeedDeg + Math.random() * this.baseSpeedDeg * 3,
-      // Ground speed is decoupled from the visual `speedDeg` (which is
-      // tuned for on-screen motion, not physical realism). Sampled from
-      // the configured range so each target gets a distinct number.
-      groundspeedKts: gsMin + Math.random() * (gsMax - gsMin),
+      speedDegPerSec: groundspeedKts * KTS_TO_DEG_PER_SEC * this.timeScale,
+      groundspeedKts,
       radiusDeg: rMin + Math.random() * (rMax - rMin),
     };
   }
 
-  private stepTarget(t: Target) {
+  private stepTarget(t: Target, dtSec: number) {
     // Gentle random-walk on heading produces curved flight paths instead
-    // of straight lines — visually more interesting for a stress demo.
-    t.heading += (Math.random() - 0.5) * 0.2;
+    // of straight lines. Scaled by dt so the turn rate (±0.5 rad/s max)
+    // is independent of the tick interval.
+    t.heading += (Math.random() - 0.5) * dtSec;
+    const stepDeg = t.speedDegPerSec * dtSec;
     // 1/cos(lat) keeps east-west travel in metres consistent as latitude
     // grows, so tracks look straight on the map rather than sagging at
     // higher latitudes.
     const xScale = 1 / Math.cos((t.lat * Math.PI) / 180);
-    t.lng += Math.cos(t.heading) * t.speedDeg * xScale;
-    t.lat += Math.sin(t.heading) * t.speedDeg;
+    t.lng += Math.cos(t.heading) * stepDeg * xScale;
+    t.lat += Math.sin(t.heading) * stepDeg;
 
     // Wrap around the bbox so the swarm stays in view forever.
     const { west, east, south, north } = this.bbox;
@@ -384,8 +397,12 @@ export class StressTargetStore {
     const now = performance.now();
     this.lastTickMs = now - this.lastTickAt;
     this.lastTickAt = now;
+    // Real elapsed time → frame-rate-independent motion. Capped at 5×
+    // the interval so a throttled background tab doesn't teleport the
+    // swarm on resume.
+    const dtSec = Math.min(this.lastTickMs, this.intervalMs * 5) / 1000;
     const ts = this.targets;
-    for (let i = 0; i < ts.length; i++) this.stepTarget(ts[i]);
+    for (let i = 0; i < ts.length; i++) this.stepTarget(ts[i], dtSec);
     // Fresh buffer reference → MobX notifies, deck.gl re-uploads.
     this.buffers = this.packFresh();
     // Keep the rolling trail history pointing at the fresh snapshot so

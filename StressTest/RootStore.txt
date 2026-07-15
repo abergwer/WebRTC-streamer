@@ -24,11 +24,14 @@ export class RootStore {
   // `intervalMs` on one doesn't affect the other. Subclassing would break
   // MobX's `makeAutoObservable` (which forbids superclasses), so per-swarm
   // defaults are passed as constructor options instead.
-  airCraftStressStore = new StressTargetStore({
-    count: 3500,
+    airCraftStressStore = new StressTargetStore({
+    count: 7000,
     intervalMs: 200,
     color: [220, 230, 255],
-    baseSpeedDeg: 0.15,
+    // 1 real second = 1 simulated minute. On-screen speed is derived
+    // from each target's sampled ground speed, so missiles (below)
+    // visibly outrun aircraft in correct proportion.
+    timeScale: 60,
     // Aircraft get a shaded ring + fading trail. Missiles stay bare
     // icons to keep the two swarms visually distinct.
     withEllipse: true,
@@ -39,15 +42,16 @@ export class RootStore {
     groundspeedRangeKts: [300, 600],
   });
   missileStressStore = new StressTargetStore({
-    count: 5000,
+    count: 7000,
     intervalMs: 250,
     color: [255, 90, 60],
-    baseSpeedDeg: 0.15,
+    timeScale: 60,
     // Ids "MS-000001" .. ; supersonic / hypersonic band.
     idPrefix: 'MS',
     logLabel: 'missile',
     groundspeedRangeKts: [800, 2500],
   });
+
 
   // Single writer for drawn-entity CRUD (create / edit / delete). The UI and
   // map engines mutate entities only through here; `drawingToolStore` stays
